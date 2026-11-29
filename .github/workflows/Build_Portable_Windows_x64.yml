@@ -1,0 +1,159 @@
+name: build-portable-maya-win-x64
+
+on:
+  workflow_dispatch:
+  push:
+    tags: [ 'v*' ]
+
+jobs:
+  build:
+    # windows-2022 — образ с предустановленными VS 2022 Build Tools (MSVC v143)
+    # и Windows SDK. CUDA 12.x в образе есть, но версию нужно контролировать явно.
+    runs-on: windows-2022
+    timeout-minutes: 350   # лимит free-tier windows runner = 6 ч
+
+    env:
+      CUDA_VERSION: "12.8.0"
+      PY_VER: "3.12.7"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python (build-time)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: 'x64'
+
+      - name: Install CUDA Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.19
+        with:
+          cuda: ${{ env.CUDA_VERSION }}
+          method: 'network'
+          sub-packages: '["nvcc","cudart","cublas","cublas_dev","cudnn","cudnn_dev"]'
+
+      - name: Verify toolchain
+        shell: pwsh
+        run: |
+          nvcc --version
+          cmake --version
+          ninja --version
+
+      - name: Install build-time Python deps
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy jinja2 regex pyyaml tqdm requests cmake ninja pillow psutil "jsonschema>=4.18,<5"
+
+      - name: Run project setup (download llama.cpp + build engines)
+        shell: pwsh
+        env:
+          # VERIFY: убедиться, что setup.py поддерживает неинтерактивный режим
+          # и переменные ниже — иначе шаг «зависнет» на вводе в headless-раннере.
+          MAYA_NONINTERACTIVE: "1"
+          CMAKE_GENERATOR: "Ninja"
+        run: |
+          python setup.py
+          # VERIFY: какие именно артефакты оказываются в build\ и в каких
+          # подпапках (maya-ds4, maya-mm3, maya-hy4 ...).
+
+      - name: Fetch embeddable Python for runtime
+        shell: pwsh
+        run: |
+          $url = "https://www.python.org/ftp/python/$env:PY_VER/python-$env:PY_VER-embed-amd64.zip"
+          Invoke-WebRequest $url -OutFile py-embed.zip
+          Expand-Archive py-embed.zip -DestinationPath runtime\python
+          # Встраиваемый дистрибутив по умолчанию не подхватывает site-packages —
+          # раскомментируем строку в *. _pth.
+          $pth = Get-ChildItem runtime\python\python3*._pth | Select-Object -First 1
+          (Get-Content $pth.FullName) -replace '^#\s*import site','import site' | Set-Content $pth.FullName
+
+      - name: Bootstrap pip inside embeddable Python
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://bootstrap.pypa.io/get-pip.py -OutFile get-pip.py
+          .\runtime\python\python.exe get-pip.py --no-warn-script-location
+
+      - name: Install runtime Python deps into portable runtime
+        shell: pwsh
+        run: |
+          # Исключаем cmake и ninja — это инструменты сборки, не runtime.
+          .\runtime\python\python.exe -m pip install --no-warn-script-location `
+            numpy jinja2 regex pyyaml tqdm requests pillow psutil "jsonschema>=4.18,<5"
+
+      - name: Stage project + binaries
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path stage\app | Out-Null
+          # Копируем исходники/скрипты приложения; исключаем .git, .venv, build, zip.
+          robocopy . stage\app /E /XD .git .venv build stage /XF *.zip | Out-Null
+          # Кладём собранные движки.
+          if (Test-Path build) {
+            robocopy build stage\app\build /E | Out-Null
+          } else {
+            Write-Error "Папка build не найдена — измените путь под фактический вывод setup.py."
+          }
+
+      - name: Bundle MSVC runtime DLLs
+        shell: pwsh
+        run: |
+          $dlls = @("msvcp140.dll","msvcp140_1.dll","msvcp140_2.dll",
+                    "vcruntime140.dll","vcruntime140_1.dll",
+                    "concrt140.dll","vcomp140.dll")
+          foreach ($d in $dlls) {
+            $src = "C:\Windows\System32\$d"
+            if (Test-Path $src) { Copy-Item $src runtime\python\ -Force }
+          }
+
+      - name: Bundle CUDA runtime DLLs
+        shell: pwsh
+        run: |
+          # Перераспространение cudart/cublas разрешено EULA NVIDIA;
+          # cudnn — ограничено, прикладывать только если EULA это позволяет
+          # для вашего сценария (см. анализ в разделе 3).
+          $cudaBin = "$env:CUDA_PATH\bin"
+          $patterns = @("cudart64_*.dll","cublas64_*.dll","cublasLt64_*.dll")
+          foreach ($p in $patterns) {
+            Get-ChildItem $cudaBin -Filter $p -ErrorAction SilentlyContinue |
+              Copy-Item -Destination runtime\python\ -Force
+          }
+          # Опционально — cudnn*:
+          Get-ChildItem $cudaBin -Filter "cudnn*.dll" | Copy-Item -Destination runtime\python\
+
+      - name: Launcher
+        shell: pwsh
+        run: |
+          $bat = @"
+          @echo off
+          setlocal
+          set "MAYA_HOME=%~dp0"
+          set "PATH=%MAYA_HOME%runtime\python;%MAYA_HOME%runtime\python\Scripts;%PATH%"
+          "%MAYA_HOME%runtime\python\python.exe" "%MAYA_HOME%stage\app\maya.py" %*
+          "@
+          Set-Content -Path run-maya.bat -Value $bat -Encoding ASCII
+
+      - name: Assemble portable tree
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path portable | Out-Null
+          Move-Item runtime\python        portable\python
+          Move-Item stage\app             portable\app
+          Move-Item run-maya.bat          portable\run-maya.bat
+          # В launcher зашит путь runtime\python — поправляем под portable\python
+          (Get-Content portable\run-maya.bat) -replace 'runtime\\python','python' |
+            Set-Content portable\run-maya.bat -Encoding ASCII
+
+      - name: Compress artifact
+        shell: pwsh
+        run: |
+          Compress-Archive -Path portable\* -DestinationPath maya-portable-win-x64.zip -CompressionLevel Optimal
+          (Get-Item maya-portable-win-x64.zip).Length / 1MB | ForEach-Object { "Size: {0:N1} MB" -f $_ }
+
+      - name: Upload
+        uses: actions/upload-artifact@v5
+        with:
+          name: maya-portable-win-x64
+          path: maya-portable-win-x64.zip
+          retention-days: 14
+          
