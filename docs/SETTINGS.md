@@ -272,6 +272,7 @@ These settings change what the engine chooses (put them in the config with `--en
 | `MAYA_LOOP_GUARD_COLLAPSE_MAX` | 32000 | the server: how many characters of conversation (content, reasoning and tool calls, roughly tokens x 3.5) the loop guard may still rewrite history in. Above it the prompt is left whole - a collapse changes the prompt's prefix, so the engine's snapshot and checkpoints no longer match and the whole conversation is read again (a 126K-token prompt: 16 chunks, about 2 minutes). The generation-side protections (`stops_short`, `keep_going`, the repetition penalty) still apply there. `0` = no limit, the behaviour before this setting. See #702. |
 | `MAYA_PAR_MAX` | off | the server, every model: the most conversations at once it asks of the engine - a config's `--parallel` above it starts as this many, and the requests beyond it wait in the server's queue (for a card the model already fills, where one more conversation leaves the prompt path no room). Off (or `0`): `--parallel` as the config says |
 | `MAYA_MODEL_MANAGEMENT` | on | the server: llama.cpp's model management endpoints `POST /models/load`, `POST /models/unload` and `GET /models/sse`, for API clients and commands (load the model, free its GPU memory, watch its state). They need the API key when one is set. `0` = off (as `"model_management": false` in the config); off, they answer 404 |
+| `MAYA_IDLE_UNLOAD_S` | 0 (off) | the server: seconds without a request before the engine unloads (freeing GPU memory and pinned RAM; the next request loads it again). Used as the default fallback when `--idle-unload` and the run config's `"idle_unload_s"` are unset, so the setting carries across dashboard model switches (`os.execv`) and newly installed models |
 | `MAYA_WEB_UI` | on | the server: Maya's web page (`/`, `/web/*`, `/fonts/*`). `0` = off (as `"web_ui": false` in the config): an API-only server - those paths answer 404 as any unknown one, while `/v1/*`, `/v1/messages`, Maya's model API and `/health` answer as before; the page's data routes (`/settings`, `/metrics`, `/mcp`, `/api/*`, `/status`) need the API key when one is set, page or no page. A setup again keeps the config's `"web_ui"` |
 | `MAYA_VIDEO_MAX_FRAMES` | 240 | the server (GLM): the most frames a video may give (read at 4 a second, so 240 = a minute); a longer video is refused before it is decoded, with its length in the message. Every frame takes an image's share of the context. Videos need ffmpeg and ffprobe installed |
 
@@ -727,6 +728,18 @@ context shares the memory beside the model among the N conversations.
   piece's (a prompt that fits in one piece still goes after one token). A share helps a short answer beside a long
   read (on 3 GPUs, 20: a 24-token answer beside a 101K read done in 15-30 s, not 56 s) but delays the next long
   reads, so it is off: in `tools/ds4/agent_bench.py` it made a turn's first token later.
+  `MAYA_DS4_READ_SLOTS=<n>` bounds how many of the prompts being read take turns a piece at a time when several long
+  ones came at once. The round robin is fair, but fair over many long prompts is every one's first token behind them
+  all: 8 x 128K documents read a piece each finish together at the whole read's end, none earlier. At most the oldest
+  `<n>` of them share the turn, the rest wait whole in the order they came until one of them is read to its end,
+  stopped or ended; with `1` the oldest reads alone, the rest of its prompt in one run, as a lone request's read. A
+  prompt that fits in one piece is never made to wait, and the answers' rounds between the pieces are unchanged
+  (`_ROUNDS`/`_SHARE` above are the turn's time; `_SLOTS` is its width). `0`, the default: every reading prompt a
+  piece a cycle, as before. `MAYA_DS4_READ_PROF=1` prints a line a read turn (the request, how much of it is read,
+  the turn's ms, the turn's shape). On 8x L40S (8 documents of ~128K tokens poured at once, each then decoding), `1`
+  against the default: the first token p50 238.8 s against 357.3 (-33%), p90 -14%, the earliest user's 55.8 s
+  against 212.6 (-74%), the whole run 2679 against 2456 tok/s (+9%), the first document alone at its full lone
+  reading speed; `2` gave the earliest users back most of the wait and was left out.
   `MAYA_DS4_READ_ORDER=arrival` reads each prompt in the order it came, the others waiting (as v1.1.34 did); with an answer running, the prompt is read in pieces and the answer writes between them, so it never stalls for a whole read. On 3 GPUs
   (2x RTX 5090 + RTX 3090, GSQ IQ2_XXS, about half the experts in RAM), `tools/ds4/agent_bench.py` - 4 agents x 8
   turns, 4-12K-token first prompts, tool results of 150-2,000 tokens with one in ten of 5-20K: a turn's first token
@@ -801,6 +814,7 @@ within the run-to-run spread.
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_DS4_MULTI_ATTN` | on (1) | with `--parallel` above 1, a step's attention for all its requests' rows in one launch a step instead of one a request (the same bits); `0`: one a request, as before |
+| `MAYA_DS4_TRUNK_HOST_TIMING` | off (0) | `1`: with `--parallel`, the host's time in each step of two or more requests together, without a profiler: every 50 steps one stderr line `ds4: trunk host timing n=50 pre_ms=.. launch_ms=.. sync_ms=.. tick_ms=.. gap_ms=.. rows=..` - the plan and the step's setup, the layers' launches, the wait for the GPU, the expert cache's tick, the time from the previous step's end to this one's start (the drafter, the sampler and the rest of the host; it counts an idle server's wait for a request too, so read it under load), and the mean rows a step. Nothing else changes |
 
 #### Pieces, restore points and the parts check
 
@@ -1093,7 +1107,7 @@ layers, then the next GPU's. Four settings help that path when the experts sit i
 
 | Setting | Default | |
 | --- | --- | --- |
-| `DS4_FLOW_COPY_DMA` | off (0) | `1`: on the flow, an expert with a pinned RAM copy is DMA'd from that copy, any format - one part, or each matrix's rows from its NUMA part where the copies are split across sockets (a layer on one GPU) (the same bytes); unset or `0`: the readers copy it into the pinned staging first. Worth turning on with AMD: one RX 7900 XTX beside 128 GB of dual-channel DDR4-3200 (Maya-XS, 94 GB of CPU-lane experts copied and pinned) read prompts of 16 / 64 / 256 / 1,024 / 4,096 new tokens 42-49% faster (4K: 28%): the staging's memcpy took 75-82% of the engine's CPU time while a prompt read, and the RAM's own counters gave ~1,350 GB of traffic for the reads against ~455 GB without it. The logits are the same bit for bit |
+| `DS4_FLOW_COPY_DMA` | off (0); on for `--mmap-experts auto`'s part copy | `1`: on the flow, an expert with a pinned RAM copy is DMA'd from that copy, any format - one part, or each matrix's rows from its NUMA part where the copies are split across sockets (a layer on one GPU) (the same bytes); `0` (or unset outside `--mmap-experts auto`'s part copy): the readers copy it into the pinned staging first. Worth turning on with AMD: one RX 7900 XTX beside 128 GB of dual-channel DDR4-3200 (Maya-XS, 94 GB of CPU-lane experts copied and pinned) read prompts of 16 / 64 / 256 / 1,024 / 4,096 new tokens 42-49% faster (4K: 28%): the staging's memcpy took 75-82% of the engine's CPU time while a prompt read, and the RAM's own counters gave ~1,350 GB of traffic for the reads against ~455 GB without it. The logits are the same bit for bit |
 | `DS4_YOCO_FLOW` | off (0) | `1`: the YOCO prompt skip also on a layer split whose groups are on the flow (changes the answers slightly) |
 | `DS4_CHUNK_GFX11` | `4096` on RDNA 3 / 3.5 (gfx11) GPUs | the largest prompt chunk, in tokens, on gfx11 GPUs. Integrated ones (Strix / Gorgon Halo) read a long prompt faster in 4K chunks (experts resident); a discrete card that streams its experts from RAM can read faster in the default's larger chunks (one RX 7900 XTX: +15-45% prompt speed with `0`). `N`: this cap; `0`: the default chunk (changes the answers slightly) |
 | `DS4_CHUNK_AUTO` | off (0) | `1`: on a layer split, a prompt's chunk from its length, so every group has work (changes the answers slightly) |
@@ -1389,6 +1403,7 @@ on are used (`taskset`, a container's cpuset).
 | `DS4_COPY_NUMA` (the config's `"env"`) | 2 parts at most | the CPU lane's RAM copies of its experts in this many NUMA parts, `1`-`4`, each on its own node with a worker pool there - so a host of three or four sockets uses them all (the default takes two). 4x Xeon E7-8880 v4 (88 cores), Maya-S + DSpark, `--mmap-experts off`: two RTX 3090s (a pair on sockets 0-1, and one on 2-3, two runs each on the first) 37-39 -> 49 tok/s decode, after a 68K prompt 24-26 -> 32-33 tok/s, the prompt read 644-655 -> 805 tok/s on the first pair (802 both ways on the second); four RTX 3090s (less on the CPU lane) unchanged |
 | `MAYA_DS4_COPY_ROOM` | on (Linux, two NUMA parts or more) | an EXL3 pack: each NUMA node makes room for its part of the CPU lane's RAM copies before they are filled: a node whose free memory is short but which holds file cache (another model's files, read before this start - the usual state after a switch of models) releases that much of the cache first, through the kernel's own reclaim, never more than the node holds. Without it the kernel lends the part's memory from the other node before it reclaims (the copies prefer their node, they do not require it), so one node's workers read their weights across the sockets and part of the copies lose their huge pages. The copies' memory is then touched at once, before the load's own reads fill the room again. 2x Xeon Gold 6152, RTX 3090 + eight RTX 5060 Ti, EXL3 3.5 bpw (142.6 GB of copies), 157 GB of another model's files in the cache at the start: the copies 115 / 35 GB on the two nodes (109 GB of them on huge pages) -> 82 / 68 GB (all on huge pages, as a start with the memory free), the load 804 -> 175 s, decode 55.4 -> 60.7 tok/s greedy and 54.4 -> 60.5 at temperature 1 (five prompts, 384 tokens each, DSpark; a start with the memory free: 63.2 / 60.1 before, 62.6 / 61.2 with it). The log says what each node released (`ds4: NUMA node 1 had ... GB free ...`). `0`: the copies wherever memory is free, as before |
 | `MAYA_DS4_LANE_SPIN_US` | 20000 | the lane's workers spin this many us idle before they sleep (0 .. 1000000): a decode hands the lane work on few layers, and on an APU a shorter spin leaves the integrated GPU more of the shared power (the answers are the same) |
+| `MAYA_DS4_LANE_PAR_QUANT` | off | `1`: on the CPU lane's low-bit (IQ) experts, the input rows' conversion to Q8_K, and each expert's hidden rows' before the down step, are split by 256-value blocks over the lane's threads instead of done one row after another on the service thread. A block's bytes depend on its 256 values alone, so the bytes are the same and so are the answers. Only an expert type whose activation is Q8_K is split; other types run as before |
 | `MAYA_DS4_CPU_SPLIT_COLS` | off | `1`: a call of few EXL3 experts on the lane (a decoded token's one or two a layer) has its gate / up and down pieces cut by columns too, so more of the lane's threads share it. A step is cut only where its pieces would leave threads idle for a whole piece (fewer than 8 jobs a thread), into the equal runs that take the fewest rounds; a call of more experts runs as before. Each output is the same sum in the same order, so the answers are the same bit for bit (`ds4_cpu_split_test` checks it; with the engine's own `DS4_CPU_FLOW_CHECK=1` - that bare name, in the config's `"env"`, as the engine reads no `MAYA_` or `MAYA_` name of it - each call is checked against the uncut steps). Off until measured: it may help where the lane has many threads for the few experts a layer leaves it |
 | `MAYA_DS4_CPU_W16` | off | `1`: on a CPU whose lane runs the AVX2 tier (no AVX-512), the EXL3 experts' codebook products and byte sums are computed in 16-bit lanes, a tile row's two halves at once (an expert's call of 1-3 tokens; 4 or more keep the 32-bit path) - fewer of the uops that Haswell and Broadwell run on one port only. The same byte sums and the same float steps, so the answers are the same bit for bit (`exl3_cpu_w16_test` checks it; `DS4_CPU_W16_CHECK=1`, the engine's bare name, checks each lane call against the 32-bit path). The log says whether it took (`ds4: CPU lane: EXL3 codebook products in 16-bit lanes on`); other tiers ignore it. Off until measured: CPUs with more integer-multiply ports (AMD Zen) may not gain |
 | `MAYA_EXL3_AVX2_SHUF` | off | `1`: on a CPU whose EXL3 CPU lane runs the AVX2 tier (no AVX-512), the trellis windows that start on a byte boundary (a shift of 8, 16 or 24 bits) are cut out with byte shuffles instead of vector shifts - on Haswell and Broadwell every vector shift shares the one port the codebook multiplies are bound by. Read by the EXL3 CPU kernels, so every model's CPU lane takes it (`MAYA_EXL3_AVX2_SHUF=1` when an engine is started directly). The same states, so the answers are the same bit for bit (`exl3_cpu_shuf_test` checks it); at its first call the kernel also checks the shuffles against the shifts on random weights and stays off if any output differs, with one line in the log either way (`EXL3 CPU lane: MAYA_EXL3_AVX2_SHUF=1, ... start check 0 of N outputs differ - on`). Other tiers ignore it. Off until measured: CPUs with two vector-shift ports may not gain |
@@ -1630,9 +1645,11 @@ the sampling settings), which starts at the model's default. Off by default ever
 The switch is there only when the model has a direction file and its engine projects one: DeepSeek (`maya-ds4`),
 MiniMax (`maya-mm3`, not with `--tp`: the tensor-parallel path does not project), and GLM-5.3-Flash and GLM-5.3
 (`maya --glm-pack ... --ablate FILE`, a control vector of the model's hidden size; not on the Mac engine) and
-Inkling-2-Mini (`maya-ik2`, not with `IK2_EP` / `IK2_TP`, which sum the residual on the other card). Qwen has
+Inkling-2-Mini (`maya-ik2`, not with `IK2_EP` / `IK2_TP`, which sum the residual on the other card) and
+Qwen4-35B-A3B (`maya-qwen4moe`, on its CPU, CUDA, HIP and SYCL backends). Qwen has
 none. Maya's own direction files are published for DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, GLM-5.3-Flash, GLM-5.3 and
-Inkling-2-Mini (the setup downloads them, see below); for another model `tools/ablate_fit.py` fits one. On GLM the projection covers every write of the
+Inkling-2-Mini, and Qwen4-35B-A3B's is fetched the same way from its repo (the setup downloads them, see below); for
+another model `tools/ablate_fit.py` fits one. On GLM the projection covers every write of the
 main layers on every path - the decode token, the verify windows, the batched rows of `--parallel` (each row by its
 own conversation), the prompt chunks, every card of a split and the experts the CPU lane computes (they join the FFN
 output before it is projected; the lossy `MAYA_GLM_DEFER_CPU` deferral is skipped for a projecting conversation). The
@@ -1642,7 +1659,15 @@ visit - the attention's (the short conv's output, before it joins the stream or 
 three passes of the looped core each project their own: the token path, the verify windows, the prompt chunks, the
 batched rows of `--parallel` (each row by its own conversation), two GPUs and the offload path with the experts in RAM.
 The drafter (the DSpark model and the prompt lookup) only proposes: the main layers check every draft, so drafting
-on and off give the same tokens with the direction on. Without a file, the Models page
+on and off give the same tokens with the direction on. On Qwen4-35B-A3B the projection covers the two writes of
+every layer - the attention's or Gated DeltaNet's output and the MoE's, before they join the four hyper-connection
+streams - on every path: the token, the verify windows, the prompt chunks and the batched rows of `--parallel`, on the
+CPU and on the CUDA, HIP and SYCL backends. The streams also carry the token's embedding and the per-layer embeddings
+(PLE), which no write projection reaches, so removing the component once (scale 1) leaves most refusals in place; the
+model's file sets `maya.ablate.scale` 1.75 (an over-projection: each write's component along r is turned past zero),
+measured on UD-Q4_K_XL and UD-IQ1_S. The MTP drafter only proposes and the projecting trunk checks every draft, so the
+tokens kept are the ablated model's; as without a direction, a verify window's rows can round differently from
+one-token steps, so a long answer with drafting on can be worded differently from one with drafting off. Without a file, the Models page
 and the Chat show no switch, `/health` and `/props` say `"ablate": {"available":
 false, ...}`, and a request with `"ablate": true` gets a 400 (an answer that came back unchanged could not be told from
 one that was ablated).
@@ -1669,7 +1694,7 @@ at), `maya.ablate.model`, `maya.ablate.fitted_on` (the quant it was fitted on) a
 names it as `"ablate": {"file": "<path>", "fitted_on": "<quant>"}` (optional `"scale"`), with `--ablate FILE
 --ablate-default off` in its engine `args`. The setup downloads the file from the `refusal-directions/` folder of the
 model's own Maya repo, or from the repo's top when that folder has none (`GLM-5.3-Flash`, `GLM-5.3`,
-`DeepSeek-V4.1-Flash`, `MiniMax-M3.1-Flash` and `Inkling-2-Mini-refusal-direction.gguf`, a few KB, into
+`DeepSeek-V4.1-Flash`, `MiniMax-M3.1-Flash`, `Inkling-2-Mini` and `Qwen4-35B-A3B-refusal-direction.gguf`, a few KB, into
 `<models folder>/refusal-directions/`), and writes both; when the repo has none yet, there is no connection or the file
 is not a direction for that model, the setup goes on without it and the switch stays off. A file named by hand (outside
 that folder) is kept as it is.
@@ -1689,6 +1714,13 @@ candidates) and the direction of the best one is written (`maya.ablate.fit_layer
 sum of the writes up to a visit stands in for the stream there, as the streams' mean does on DeepSeek. The file's one
 direction is then projected out at every visit's writes, as on the other models. A prompt is read in one chunk for the
 fit (up to 512 tokens: the fitting sets' prompts are well below that).
+
+On Qwen4-35B-A3B (hyper-connections, four streams) `collect` sums the plain writes as everywhere else, and
+`MAYA_ABLATE_CAPTURE_MODE=res` reads the streams' mean of the residual each mixer reads instead (two records a layer,
+already the residual: not for `collect`'s sum). The shipped direction is the writes' sum entering layer 26 (of 40),
+thinking off and on pooled, fitted on UD-Q4_K_XL; `fit`'s own pick (the layer whose direction separates the held-out
+prompts best, 17) still refused 88% of 25 held-out prompts at scale 1 and 12% at 1.5, so the layer and the scale came
+from measured refusal rates, not from the separation score.
 
 ## DeepSeek: tensor parallel 2 on Maya's own quants
 
@@ -1750,6 +1782,8 @@ against the host's sums on two GPUs and times them.
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_DS4_AR2` | `1` on NVIDIA, `0` on AMD | a group of two's prompt-chunk all-reduces: `1` pipelined in one launch, the same sums; `2` FP16 on the wire (half the bytes, the sums FP16's); `0`: as before v1.1.55 |
+| `DS4_AR_F16` | on (FP16 on the wire) | a group of three members or more: `0` sums the members' partials exactly, in FP32 and in member order, in the decode (`ar_rs_kernel`) and in a prompt chunk's all-reduce (`allreduce_dma`: the same pieces' schedule with the FP32 rows, twice the bytes over PCIe - on 4x CMP 170HX at PCIe Gen2, `--tp 4`, a 32K prompt reads at 1,276 tok/s against 1,618 with FP16); unset or `1`: FP16 partials and sums (half the bytes; each partial rounded and clamped to FP16's range). Before this, `0` reached the decode only. The host-summed path (`MAYA_DS4_AR_HOST`, five members or more) stays FP16 |
+| `DS4_AR_ZC_BLOCKS` | 1024 | the grid of a prompt chunk's zero-copy all-reduce kernels at most (three members or more: the sums and the gather read over PCIe from host memory). Their threads mostly wait on those loads, so a full grid holds every SM and the compute it should overlap (the next attention slab's) waits; a few blocks keep the link as busy. The same bits at any value. 4x CMP 170HX, PCIe Gen2 x16, `--tp 4`, `DS4_AR_F16=0`, 32K prompt: 1,273 tok/s at 1024; 1,382-1,402 at 4; 1,340 at 2; 1,175 at 1. A faster link wants more |
 | `MAYA_DS4_MOE_LATE_PART` | off (0) | `1`: a tensor-parallel group's decode MoE sums the members' partials first and adds the host's answer (the CPU lane's / helper's experts) after that all-reduce, on every member, in F32 - instead of the lead waiting for the answer before it joins the all-reduce. The answer is no longer rounded with the lead's partial, so the answers can change (not with the per-pick lane answers or `MAYA_MIXED_HELPER`) |
 | `MAYA_DS4_ATTN_PF` | off (0) | a mask (with `MAYA_DS4_MOE_LATE_PART=1`): while a member waits for the host's answer, blocks beside the wait read the next layer's dense weights ahead into the GPU's caches (the Infinity Cache of an RX 7900 XTX) - `1` the attention's GEMVs (`wq_a`, `wkv`, `wq_b`, `wo_a`, `wo_b`), `2` the compressor's, the indexer's and the router's, `4` the shared expert's - and stop when the answer arrives. Nothing is written but a stop word, so the results are the same. HIP: two read-ahead blocks a multiprocessor |
 | `MAYA_DS4_LATE_POST` | off (0) | `1` (with `MAYA_DS4_MOE_LATE_PART=1`): the answer's add and the MoE's HC post in one launch (the add's 16-byte order, then `hc_post`'s expression on each sum) - the same bits, one launch fewer a layer (not with the HC mix on its side stream or an ablation) |
@@ -1761,6 +1795,7 @@ against the host's sums on two GPUs and times them.
 `DS4_AR_P2P=1` puts a group's all-reduce buffers and flags in the memory of its first GPU, the other members reaching them by peer access, where the host-mapped rows were a round trip through RAM. The buffers are moved at the end of the load (peer access enabled earlier broke the load's other kernels). A group of up to four members takes it only when every member's BAR1 is at least 1 GiB (ReBAR on: the kernels' loads and stores through a 256 MiB window hung, even for 64 KB); other groups, and a buffer the first GPU has no room for (raise `--reserve-mib`), stay host-mapped. On AMD (HIP builds) the buffers stay host-mapped whatever the BAR (the peer buffers hung the first request on a pair of RX 7900 XTX, #809); the BAR size in the log is read from the card's largest BAR there. Measured on 6x RTX 3090 (tensor parallel 2, three pairs), 12K real-text prompt: prefill 1041 -> 1290 tokens/s, 24K: 1116 -> 1399, decode 96 -> 103 (one stream); tensor parallel 3: no change. The output of this engine is not bit-for-bit repeatable with or without it (last-row logits differ by up to ~4 between two runs of the same setup); the sums themselves are the same.
 | `MAYA_DS4_HIP_PEER_AR` | off (0) | a tensor-parallel pair's prompt-chunk all-reduces straight between the two GPUs' VRAM, exact (member 0's partial plus member 1's): HIP, and NVIDIA built with `DS4_CUDA_PEER_AR` (on; NVLink pairs ~1.3x faster long prompts on 8x RTX 3090). `auto` compares host, AR2 (when unset) and peer once at startup for eligible TP2 prompt groups; `0`/unset: the existing transport, no probing; `1` forces compatible P2P without timing. Requires bidirectional peer access and spare VRAM; explicit AR2 and flow groups retain their paths. `DS4_PEER_AR_TIMEOUT_S` (60) bounds a rank's wait for its partner. See [HIP_PEER_PREFILL.md](HIP_PEER_PREFILL.md) |
 | `MAYA_DS4_PEER_VMM` | off (0) | `1` (CUDA builds): a tensor-parallel pair's peer buffers - the exact peer prompt all-reduce's receive rows and flags (`MAYA_DS4_HIP_PEER_AR`) and `DS4_AR_P2P`'s - are VMM allocations (`cuMemCreate` + `cuMemSetAccess`) granted to the partner alone, instead of `cudaDeviceEnablePeerAccess`, which maps the partner's whole context through its BAR1 aperture and fails wherever the engine holds more than BAR1 on each GPU (RTX 4090 D 48 GB: a 32 GiB BAR1 against 45-48 GB of DeepSeek EXL3 a GPU, #1202). The same transport and the same sums (member 0's partial plus member 1's), so the same answers; nothing else of either GPU's memory is mapped for the other. On 2x RTX 4090 D (EXL3 2.9 bpw, `--tp 2`) the prompt-chunk all-reduce is several times faster and a long prompt is read faster, decode is the same, and almost none of BAR1 is in use. `init_peer_ar` needs about three chunk rows free when it runs (544 MiB at chunk 8192 with `auto`): a fresh pack at the default reserve can come out short and keep the host transport (the log's `peer prefill all-reduce unavailable` line), so give it `--reserve-mib` (1000 there). With the peer prompt all-reduce on, `DS4_AR_P2P` leaves the unused chunk rows host-mapped. The driver entry points are looked up at run time (no libcuda link). HIP builds: unchanged |
+| `MAYA_DS4_BAR1_GB` | off (read from sysfs) | the BAR1 aperture size in GB, given by hand where no sysfs table says it (Windows; `nvidia-smi -q` shows it under "BAR1 Memory Usage"). The load's BAR1 line also says whether each GPU has peer access to the group's first |
 | `DS4_PEER_AR_PROBE_MS` | 3000 | `MAYA_DS4_HIP_PEER_AR=auto`: each pair's startup measurement budget in ms, from after its setup; a probe that does not finish in time keeps the host transport |
 
 ## DeepSeek: helper memory in the Monitor
@@ -1981,7 +2016,7 @@ RX 7900 XTX (layer split, 64K) the shipped profile against none: 38.3 against 35
 | `--profile-out FILE` | any run: what this run routed alone (the counts read at the start taken off) also goes to `FILE`, whenever the profile is saved (after each answer, at the end) - e.g. `--serve --profile-readonly --profile-out mine.bin` collects a session's routing without touching the pack's |
 | `--spec-eval FILE` (`--n N`, 256) | the DSpark drafter's acceptance: each line of `FILE` a prompt's ids (as `--profile-run`'s), read from a fresh state, then N tokens written after it (greedy; `--temperature` / `--seed` to sample) with every draft verified - no confidence floor or cut, no prompt lookup. Per prompt and in all: tokens a round, drafts kept, per draft position and by the drafter's confidence (tenths), the drafter's and the verify's time a round. The tokens are the model's own as always; only which drafts are verified differs from serving |
 | `DS4_ROUND_LOG=<file>` | (environment) a line a decoding round that drafted, appended: the tag (`ids`, `p<n>` for a `--spec-eval` prompt, `r<n>` / `rid<n>` for a server's request), the position, the source (`dspark` or `lookup`), the drafts made, verified and kept, and the drafter's confidences - acceptance under any confidence floor can be worked out afterwards. One conversation's rounds (not a `--parallel` step of several); off: nothing written, serving unchanged |
-| `--sampler-test N` (with `--ids`) | whether speculative sampling gives the model's own draws: after the prompt and its greedy next token, the token after that is drawn 20 N times from the model's own row and N times through a drafted round (the drafts drawn from the drafter's distribution, `DS4_DSPARK_SAMPLE=1` unless set; `DS4_DSPARK_SAMPLE=0`: its argmax), the state taken back to the prompt each time. A chi-square test compares the two for four sampling chains (the last with penalties, whose drafts are the argmax); p under 0.001 is a `MISMATCH` (exit 1), and the plain draws' two halves give the same test's reference. Use a prompt whose next words are open (a story's middle, not a fact); N 1000 takes a few minutes |
+| `--sampler-test N` (with `--ids`) | whether speculative sampling gives the model's own draws: after the prompt and its greedy next token, the token after that is drawn 20 N times from the model's own row and N times through a drafted round (the drafts drawn from the drafter's distribution, `DS4_DSPARK_SAMPLE=1` unless set; `DS4_DSPARK_SAMPLE=0`: its argmax), the state taken back to the prompt each time. A chi-square test compares the two for four sampling chains (the last with penalties, whose drafts are the argmax); p under 0.001 is a `MISMATCH` (exit 1), and the plain draws' two halves give the same test's reference. Use a prompt whose next words are open (a story's middle, not a fact); N 1000 takes a few minutes. The plain draws all come from one pass's row and the drafted rounds each from a window computed afresh, so where a pass's logits differ run to run (the PCIe lane's experts: the GPU and the CPU round differently) a correct verify can read as a `MISMATCH`; `DS4_SAMPLER_FRESH=1` adds N plain draws each from a step computed afresh and judges by them (a few minutes more) |
 
 ## DeepSeek: loading the experts
 
@@ -2126,6 +2161,7 @@ until it is measured.
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_DS4_COPY_ALL` | none beside an integrated GPU | `1`: `--mmap-experts auto` copies them when they fit, as on a discrete GPU; `0`: auto never copies (on any GPU) |
+| `MAYA_DS4_COPY_PART_MIN` | `0.80` | `--mmap-experts auto` when not every CPU-lane expert fits: the most-routed part is copied (sized as `--mmap-experts off` sizes it, and the prompt path DMAs it unless `DS4_FLOW_COPY_DMA=0`) when the RAM the process can get holds at least this share of their bytes; above `1`: never a part, all or none as before. A small part cost decode on 32 / 64 GB (#339); on 128 GB beside one R9700 (111 of 117 GB copied) every turn's first token came 7-20 % sooner with the same decode (#1075). Not beside an integrated GPU, nor with `MAYA_DS4_COPY_ALL=0` |
 | `MAYA_DS4_UMA_FREE` | off | `1`: an integrated NVIDIA GPU on Linux places by MemAvailable less `MAYA_DS4_UMA_HEADROOM_GIB` when that is larger than the driver's free memory |
 | `MAYA_DS4_UMA_HEADROOM_GIB` | 6 | with `MAYA_DS4_UMA_FREE=1`: the RAM left to the rest of the system (GiB) |
 
@@ -2521,7 +2557,8 @@ Engine options, in the config's `"args"`:
 | Variable | Default | What it does |
 |---|---|---|
 | `MAYA_CPU_SENSOR_ROOT` | unset (`/sys`) | an alternate CPU-temperature sensor tree, read before `/sys`; it may hold `class/hwmon` and `class/thermal`, or `hwmon` and `thermal` directly beneath it. Intended for a VM whose host exports or simulates CPU sensors; values read there are trusted. This does not change the AMD GPU's sysfs paths |
-| `MAYA_EXPERT_RAM_GB` | unset (what the RAM allows) | caps the experts' RAM tier, in GB (the dashboard's Models page: Experts in RAM) |
+| `MAYA_EXPERT_RAM_GB` | unset (what the RAM allows) | caps the experts' RAM tier, in GiB (the dashboard's Models page: Experts in RAM) |
+| `MAYA_EXPERT_HEADROOM_GB` | buffered reads: max(6 GiB, 12% of total RAM); direct reads: max(4 GiB, 8%) | overrides the headroom subtracted from available RAM when the automatic expert tier is sized, in GiB. Read once at start; a larger value leaves a smaller expert tier. For example, `MAYA_EXPERT_HEADROOM_GB=12` leaves 12 GiB outside that tier. This is not a process-RSS limit, and the tier does not shrink under later memory pressure |
 | `MAYA_EXPERT_STAGERS` | Linux: the reads at once the model's drive serves fastest (2, 4, 8 or 16, measured in ~1 s at the first start on a drive and kept in `~/.config/project-maya/drive-reads.txt`; `MAYA_EXPERT_DRIVE_PROBE=0` skips the measurement); otherwise a quarter of the CPU threads, 2 to 8 | the threads that read a layer's experts from the file while the CPU prepares the layer (their reads overlap); `0`: read one by one when the CPU needs them |
 
 ## Hy4-Flash
@@ -2569,11 +2606,13 @@ then: no VRAM is kept for pictures, so they cost no context, no cache precision 
 (the engine's start line says `lent by the prompt buffers`). Images on the Models page turns them on or off; the details are under "Pictures" below.
 
 **Drafting with Maya's sizes:** they draft with Tencent's MTP block through the same `--mtp` as below. The sets made
-from the public release do not carry the block, so it comes as a file of its own (`Hy4-Flash-mtp-BF16.gguf`, 7.5 GB,
-one for every size, from Maya's repo: the block as in AngelSlim's GGUF, its weights unchanged). The setup puts it in
+from the public release do not carry the block, so it comes as a file of its own: by default the pre-quantized
+`Hy4-Flash-mtp-Q3_K.gguf` (1.69 GB, about 1.6 GB of VRAM, with Q3_K routed experts and Q8_0 matrices; the 7.5 GB
+`Hy4-Flash-mtp-BF16.gguf` block, about 4 GB of VRAM, remains available in Maya's repo as an alternative — one file for
+every size). The setup puts it in
 the model's folder and the pack (`tools/hy4/pack_gguf.py`, `--mtp FILE|none`) indexes it as one more file; the engine
-then finds the block as it does in a set that carries it. It takes about 4 GB of VRAM on the main GPU: the setup
-turns drafting on where that fits beside the model's own parts, and leaves it off (and the block
+then finds the block as it does in a set that carries it. The setup
+turns drafting on where the block fits beside the model's own parts, and leaves it off (and the block
 out of the pack) on smaller cards and in the 8 GB-card layout. `--drafting on|off` at the setup, or Drafting on the
 Models page, changes it. An answer written with drafting is the answer without it, token for token, on NVIDIA and on
 AMD (every size).
@@ -2702,7 +2741,8 @@ part in 8 bits as well (624 bytes a row) measured 0.223 / 0.260 on the 2048 / 40
 prompt speed are the same either way.
 
 **Drafting** (GGUF sets with an MTP block - Tencent's own Q4_K_M - and Maya's sizes with the block's own file
-beside them). `--mtp` loads the GGUF's MTP block (its BF16 weights rounded to Q8_0 at load; its copy of the output
+beside them). `--mtp` loads the GGUF's MTP block (any remaining BF16 matrices rounded to Q8_0 at load, already-quantized
+tensors such as Q3_K routed experts or Q8_0 matrices loaded as they are; its copy of the output
 head for the drafts' top token in Q4_K - only how often a draft holds depends on it) and drafts up to
 `--draft` tokens a step; the model checks them in one window, so the tokens are the model's own: greedy answers are
 the same with and without it, and with sampling a draft is kept with the model's probability of it. The VRAM plan

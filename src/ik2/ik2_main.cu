@@ -6867,6 +6867,7 @@ void lane_tune_token(bool decode) {
     else lane_tune_size(T.pick);
 }
 
+bool g_calib_kept = false;   // (lane_init: this PC's calibration read back, or written for the next start)
 bool lane_init(Model& M, const std::string& want, int threads) {
     const Config& c = M.c;
     const int C = c.C, F = c.F, K = c.K;
@@ -6934,7 +6935,12 @@ bool lane_init(Model& M, const std::string& want, int threads) {
         std::vector<int> l4;   // (the timing's layers: one format - the most common one, NVFP4 in Mini's file)
         for (int l = 0; l < c.n_layer; ++l)
             if (g_offs.fmt[l] == g_offs.fmt[c.n_layer / 2] && n_host(l) >= 24) l4.push_back(l);
-        if (l4.empty()) l4.push_back(c.n_layer / 2);
+        if (l4.empty()) {   // (none: the layer with the most experts in host memory - not one the tier holds whole,
+            int lm = c.n_layer / 2;   //  whose experts were never read into RAM)
+            for (int l = 0; l < c.n_layer; ++l)
+                if (n_host(l) > n_host(lm)) lm = l;
+            l4.push_back(lm);
+        }
         int best_n = -1, call = 0;
         double best_us = 1e30;
         for (int n : cand) {
@@ -6954,9 +6960,18 @@ bool lane_init(Model& M, const std::string& want, int threads) {
     // the split's figures: the fastest of a few runs each (an idle start: the decode re-times the lane as it goes)
     k::LaneCost cs = have ? cal : k::LaneCost{};
     if (!have) cs.lat = 30.0f;
+    // (each format timed on its layer with the most experts in host memory.  A format whose every expert the VRAM
+    //  tier holds has none there to time: its experts' host bytes were never read or pinned, so the GPU must not copy
+    //  one (#1582: an illegal memory access in the copy below, where the tier held every NVFP4 layer whole) - it
+    //  takes the other format's figures, as a format with no layer does, and the figures are not kept)
     int lay[2] = {-1, -1};
-    for (int l = 0; l < c.n_layer; ++l)
-        if (lay[g_offs.fmt[l]] < 0 || n_host(l) > n_host(lay[g_offs.fmt[l]])) lay[g_offs.fmt[l]] = l;
+    bool has[2] = {false, false};
+    for (int l = 0; l < c.n_layer; ++l) {
+        const int f = g_offs.fmt[l];
+        has[f] = true;
+        if (n_host(l) > 0 && (lay[f] < 0 || n_host(l) > n_host(lay[f]))) lay[f] = l;
+    }
+    const bool timed_all = (!has[0] || lay[0] >= 0) && (!has[1] || lay[1] >= 0);
     cudaEvent_t e0, e1;
     CU(cudaEventCreate(&e0));
     CU(cudaEventCreate(&e1));
@@ -7011,9 +7026,11 @@ bool lane_init(Model& M, const std::string& want, int threads) {
         cs.fetch[f] = best_f, cs.gpu[f] = best_g;
         CU(cudaMemsetAsync(st.tag, 0xff, (size_t) st.n * 4, g_s));   // (the slots used: free again)
     }
-    for (int f = 0; f < 2; ++f)   // (a format with no layer: the other's figures)
+    for (int f = 0; f < 2 && !have; ++f)   // (a format with no layer, or none of its experts in RAM: the other's)
         if (lay[f] < 0) cs.cpu[f] = cs.cpu[1 - f], cs.fetch[f] = cs.fetch[1 - f], cs.gpu[f] = cs.gpu[1 - f];
-    if (!have && !cal_path.empty() && cal_path != "0") {   // (kept for the next start)
+    g_calib_kept = have;
+    if (!have && timed_all && !cal_path.empty() && cal_path != "0") {   // (kept for the next start)
+        g_calib_kept = true;
         std::error_code ec;
         std::filesystem::create_directories(std::filesystem::path(cal_path).parent_path(), ec);
         if (std::ofstream out(cal_path, std::ios::app); out)
@@ -11085,6 +11102,31 @@ void hot_idle(Model& M, Stop&& stop) {
 }
 
 int main(int argc, char** argv) {
+#if defined(__linux__)
+    // Match maya-ds4 (src/ds4/ds4_main.cpp): Linux AutoNUMA (kernel.numa_balancing=1) scans default-policy VMAs and
+    // flips PTEs to PROT_NONE to sample locality. On multi-socket ROCm hosts with a large hipHostRegister expert arena,
+    // every PTE invalidation fires amdgpu_amdkfd_evict_userptr and stalls all KFD GPU queues for seconds per request.
+    // Setting MPOL_LOCAL before spawning threads keeps local allocation while excluding the process from AutoNUMA scans
+    // (IK2_NUMA_BALANCE=1 leaves the kernel default; an explicit numactl policy is preserved).
+    {
+        int pol_mode = 0;
+        const bool pol_default = syscall(SYS_get_mempolicy, &pol_mode, nullptr, 0, nullptr, 0) != 0 || pol_mode == 0;
+        if (const char* nb = std::getenv("IK2_NUMA_BALANCE"); pol_default && (nb == nullptr || std::atoi(nb) == 0)) {
+            if (syscall(SYS_set_mempolicy, 4 /* MPOL_LOCAL */, nullptr, 0) != 0) {
+                bool nb_on = false;
+                if (FILE* f = std::fopen("/proc/sys/kernel/numa_balancing", "r")) {
+                    int v = 0;
+                    nb_on = std::fscanf(f, "%d", &v) == 1 && v > 0;
+                    std::fclose(f);
+                }
+                if (nb_on)
+                    std::fprintf(stderr, "maya-ik2: set_mempolicy(MPOL_LOCAL) failed (%s) while kernel.numa_balancing=1 "
+                                         "(on multi-socket ROCm this evicts KFD userptr queues; grant CAP_SYS_NICE or "
+                                         "run sysctl -w kernel.numa_balancing=0)\n", std::strerror(errno));
+            }
+        }
+    }
+#endif
     std::string model, toks, dump, draft_path, drafting;
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
     bool serve = false, serve_maya = true;   // (--serve: Maya's engine protocol; --serve-ik2: the @-line one)
@@ -13389,34 +13431,46 @@ int main(int argc, char** argv) {
             // load goes on on the cache path below.  No budget known (Linux, AMD), or all of them under it: none.
             size_t file_b = 0;        // (their bytes)
             bool by_budget = false;   // (the pinning held to the budget: no refusal met)
-            if (uint64_t left = 0; !(getenv("IK2_PIN_CAP_GB") && *getenv("IK2_PIN_CAP_GB")) && pin_budget_left(left)) {
+            const char* cap_env = getenv("IK2_PIN_CAP_GB");
+            const bool has_pin_cap = cap_env && *cap_env;
+            {
+                uint64_t left = 0;
+                const bool known = pin_budget_left(left);
+                if (known || has_pin_cap) {
 #ifdef _WIN32
-                const size_t pgb = 2 * 4096;   // (a run's first and last page, counted with every expert: never under)
+                    const size_t pgb = 2 * 4096;   // (a run's first and last page, counted with every expert: never under)
 #else
-                const size_t pgb = 2 * (size_t) sysconf(_SC_PAGESIZE);
+                    const size_t pgb = 2 * (size_t) sysconf(_SC_PAGESIZE);
 #endif
-                size_t need = 0;
-                std::vector<int> idx;
-                for (int l = 0; l < c.n_layer; ++l)
-                    for (int e = 0; e < c.E; ++e)
-                        if (!M.L[l].nopin[e]) need += M.L[l].slot_bytes + pgb, idx.push_back(l * c.E + e);
+                    size_t need = 0;
+                    std::vector<int> idx;
+                    for (int l = 0; l < c.n_layer; ++l)
+                        for (int e = 0; e < c.E; ++e)
+                            if (!M.L[l].nopin[e]) need += M.L[l].slot_bytes + pgb, idx.push_back(l * c.E + e);
 #if defined(_WIN32) && !defined(MAYA_USE_HIP)
-                // (Windows with an NVIDIA card: never up to the whole budget left - Windows refused pins 0.1 to 0.6 GiB
-                //  under it, and after one the card took no allocation (#1378, #1366).  max(1.5 GiB, 3%) of it stays
-                //  unpinned beside IK2_PIN_ROOM_MB: winpin::experts_cap)
-                const size_t room = pin_budget_room(), cap = (size_t) maya::core::winpin::experts_cap(left, room);
+                    // (Windows with an NVIDIA card: never up to the whole budget left - Windows refused pins 0.1 to 0.6 GiB
+                    //  under it, and after one the card took no allocation (#1378, #1366).  max(1.5 GiB, 3%) of it stays
+                    //  unpinned beside IK2_PIN_ROOM_MB: winpin::experts_cap)
+                    const size_t room = pin_budget_room();
+                    size_t cap = known ? (size_t) maya::core::winpin::experts_cap(left, room) : SIZE_MAX;
 #else
-                const size_t room = pin_budget_room(), cap = left > room ? (size_t) left - room : 0;
+                    const size_t room = pin_budget_room();
+                    size_t cap = known ? (left > room ? (size_t) left - room : 0) : SIZE_MAX;
 #endif
-                if (need > cap) {
-                    by_budget = true;
-                    if (!off_value.empty())
-                        std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return off_value[a] > off_value[b]; });
-                    size_t acc = 0;
-                    for (int i : idx) {
-                        Layer& Ly = M.L[i / c.E];
-                        if (acc + Ly.slot_bytes + pgb <= cap) acc += Ly.slot_bytes + pgb;
-                        else Ly.nopin[i % c.E] = 1, file_b += Ly.slot_bytes;
+                    if (has_pin_cap) {
+                        const size_t env_cap = (size_t) (std::max(0.0, std::atof(cap_env)) * 1073741824.0);
+                        cap = std::min(cap, env_cap);
+                    }
+                    if (need > cap) {
+                        by_budget = true;
+                        if (!off_value.empty())
+                            std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return off_value[a] > off_value[b]; });
+                        size_t acc = 0;
+                        for (int i : idx) {
+                            Layer& Ly = M.L[i / c.E];
+                            if (acc + Ly.slot_bytes + pgb <= cap) acc += Ly.slot_bytes + pgb;
+                            else Ly.nopin[i % c.E] = 1, file_b += Ly.slot_bytes;
+                        }
                     }
                 }
             }
@@ -13884,7 +13938,7 @@ int main(int argc, char** argv) {
             if (faster && g_offs.keep)   // (the plan read the same calibration: not expected)
                 std::printf("NOTE maya-ik2: the recent experts were planned for mode A and the decode is lane parity: "
                             "the same answers, a smaller tier - IK2_RECENT=0 gives the room back\n");
-            if (!faster && tier_guess)
+            if (!faster && tier_guess && g_calib_kept)   // (not kept - IK2_CALIB=0, a format not timed: no promise)
                 std::printf("NOTE maya-ik2: the VRAM tier was filled for lane parity (whole layers, the looped ones "
                             "first: no calibration of this PC kept yet); once it is kept (the next start) the tier is "
                             "filled for mode A (picks a byte). The answers are mode A's either way.\n");
